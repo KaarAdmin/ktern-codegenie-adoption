@@ -10,7 +10,7 @@ import { formatCurrency } from '@/lib/utils'
 import { TokenAllocationProject } from '@/types'
 import { useToast } from '@/contexts/ToastContext'
 import { Search, Pencil, CheckCircle2, XCircle } from 'lucide-react'
-import { EditTokenAllocationModal } from './EditTokenAllocationModal'
+import { EditTokenAllocationDrawer } from './EditTokenAllocationDrawer'
 
 type FilterMode = 'all' | 'subscribed'
 
@@ -90,7 +90,8 @@ export function TokenAllocation() {
     }
     setProjects((prev) => prev.map((p) => (p._id === project._id ? updated : p)))
     showSuccess(`Token allocation updated for ${project.projectName}`)
-    setEditing(null)
+    // Keep the drawer open: the drawer closes itself once all of its changes are saved.
+    setEditing(updated)
   }
 
   return (
@@ -195,7 +196,7 @@ export function TokenAllocation() {
         </div>
       )}
 
-      <EditTokenAllocationModal
+      <EditTokenAllocationDrawer
         project={editing}
         onClose={() => setEditing(null)}
         onSave={handleSave}

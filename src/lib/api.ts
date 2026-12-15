@@ -1,9 +1,11 @@
-import { LoginRequest, LoginResponse, RefreshTokenRequest, AdoptionSummaryResponse, AdoptionInsightsRequest, AdoptionInsightsResponse, AdoptionTableTooLargeDetail, TokenAllocationResponse, UpdateTokenAllocationRequest, UpdateTokenAllocationResponse } from '@/types'
+import { LoginRequest, LoginResponse, RefreshTokenRequest, AdoptionSummaryResponse, AdoptionInsightsRequest, AdoptionInsightsResponse, AdoptionTableTooLargeDetail, TokenAllocationResponse, UpdateTokenAllocationRequest, UpdateTokenAllocationResponse, UserAllocationResponse, UpdateBudgetScopeResponse, UserBudgetItem, UpdateUserBudgetsResponse } from '@/types'
 
 const LEGACY_APP_URL = process.env.NEXT_PUBLIC_LEGACY_APP_URL
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL
 
-class ApiError extends Error {
+export class ApiError extends Error {
+  /** Raw `detail` from the error response body, when present. */
+  public detail?: unknown
   constructor(public status: number, message: string) {
     super(message)
     this.name = 'ApiError'
@@ -121,6 +123,18 @@ export async function refreshToken(): Promise<string> {
   }
 }
 
+/** Builds a readable message from a backend `detail` (string or object). */
+export function describeErrorDetail(detail: unknown): string | null {
+  if (typeof detail === 'string') return detail
+  if (detail && typeof detail === 'object') {
+    const d = detail as { message?: string; errors?: string[]; excess?: number }
+    if (Array.isArray(d.errors) && d.errors.length) return d.errors.join('; ')
+    if (d.message) {
+      return d.excess != null ? `${d.message} (over by ${d.excess})` : d.message
+    }
+  }
+  return null
+}
 export async function apiRequest<T>(
   url: string,
   options: RequestInit = {}
@@ -200,7 +214,9 @@ export async function apiRequest<T>(
 
     // Return the new response data
     if (!response.ok) {
-      throw new ApiError(response.status, `API request failed: ${response.statusText}`)
+      const apiError = new ApiError(response.status, describeErrorDetail(responseData?.detail) ?? `API request failed: ${response.statusText}`)
+      apiError.detail = responseData?.detail
+      throw apiError
     }
     
     return await response.json()
@@ -289,6 +305,75 @@ export async function updateTokenAllocation(
   })
 }
 
+// ===== User Budget Allocation =====
+const USER_ALLOCATION_URL = `${API_BASE_URL}/codegenie/api/adoptionDashboard/user-allocation`
+/** Fetches one page (100 users) of a project's users. The server does no search or sort. */
+export async function getUserAllocationPage(
+  projectId: string,
+  page: number
+): Promise<UserAllocationResponse> {
+  const params = new URLSearchParams({ projectId, page: String(page) })
+  return apiRequest<UserAllocationResponse>(`${USER_ALLOCATION_URL}?${params.toString()}`)
+}
+
+/** Safety stop so a misbehaving `hasMore` can never loop forever (10 pages = 1k users). */
+const MAX_USER_ALLOCATION_PAGES = 10
+
+/**
+ * Loads every user by requesting pages in order until `pagination.hasMore` is
+ * false. Search, sort and paging are then done on the returned list.
+ */
+export async function getUserAllocation(
+  projectId: string
+): Promise<Pick<UserAllocationResponse, 'budgetScope' | 'users'>> {
+  const users: UserAllocationResponse['users'] = []
+  let budgetScope: UserAllocationResponse['budgetScope'] = 'project'
+  for (let page = 1; page <= MAX_USER_ALLOCATION_PAGES; page++) {
+    const res = await getUserAllocationPage(projectId, page)
+    budgetScope = res.budgetScope
+    users.push(...(res.users ?? []))
+    if (!res.pagination?.hasMore) return { budgetScope, users }
+  }
+  throw new Error('Too many user pages returned; stopped loading users')
+}
+/** Switches a project to user-level budgets. Only `user` is accepted (one-way). */
+export async function updateBudgetScope(projectId: string): Promise<UpdateBudgetScopeResponse> {
+  return apiRequest<UpdateBudgetScopeResponse>(
+    `${USER_ALLOCATION_URL}/scope?projectId=${encodeURIComponent(projectId)}`,
+    { method: 'POST', body: JSON.stringify({ budgetScope: 'user' }) }
+  )
+}
+/** Server limit per PATCH (MAX_BULK_USER_BUDGET_EDITS). */
+const MAX_BULK_USER_BUDGET_EDITS = 500
+
+/**
+ * Sets the budget for one or many users. Valid items apply even if others fail.
+ * More than 500 items are sent as sequential chunks (the server takes a
+ * per-project lock, so chunks must not run in parallel) and merged.
+ */
+export async function updateUserBudgets(
+  projectId: string,
+  allocations: UserBudgetItem[]
+): Promise<UpdateUserBudgetsResponse> {
+  const url = `${USER_ALLOCATION_URL}/users?projectId=${encodeURIComponent(projectId)}`
+  let merged: UpdateUserBudgetsResponse | null = null
+  for (let i = 0; i < allocations.length; i += MAX_BULK_USER_BUDGET_EDITS) {
+    const res = await apiRequest<UpdateUserBudgetsResponse>(url, {
+      method: 'PATCH',
+      body: JSON.stringify({ allocations: allocations.slice(i, i + MAX_BULK_USER_BUDGET_EDITS) }),
+    })
+    if (!merged) {
+      merged = res
+    } else {
+      merged.results.push(...res.results)
+      for (const k of Object.keys(merged.counts) as (keyof typeof merged.counts)[]) {
+        merged.counts[k] += res.counts[k]
+      }
+    }
+  }
+  if (!merged) throw new Error('No user budgets to update')
+  return merged
+}
 export function logout(): void {
   localStorage.removeItem('ktoken')
   localStorage.removeItem('krefreshToken')
