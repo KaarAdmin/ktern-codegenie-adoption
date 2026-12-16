@@ -152,3 +152,60 @@ export interface UpdateTokenAllocationResponse {
   project?: TokenAllocationProject;
   detail: string;
 }
+
+// ===== User Budget Allocation =====
+
+export type BudgetScope = 'project' | 'user';
+
+export interface UserAllocationUser {
+  userId: string;
+  name: string;
+  email: string | null;
+  allocatedAmount: number;
+  hasBudget: boolean;
+  usedAmount: number;
+  active: boolean;
+  inviteStatus?: string;
+}
+
+export interface UserAllocationResponse {
+  status_code: number;
+  projectId: string;
+  budgetScope: BudgetScope;
+  users: UserAllocationUser[];
+  pagination: { page: number; pageSize: number; hasMore: boolean };
+  detail: string;
+}
+
+export interface UpdateBudgetScopeResponse {
+  status_code: number;
+  projectId: string;
+  budgetScope: BudgetScope;
+  previousBudgetScope: BudgetScope;
+  changed: boolean;
+  usersWithoutBudget: number;
+  warnings: { code: string; message: string }[];
+  detail: string;
+}
+
+export interface UserBudgetItem {
+  userId: string;
+  budget: number;
+}
+
+export interface UserBudgetResult {
+  userId: string;
+  status: 'updated' | 'unchanged' | 'notFound' | 'invalid';
+  name: string | null;
+  allocatedAmount: number | null;
+  previousAllocatedAmount: number | null;
+  error: string | null;
+}
+
+export interface UpdateUserBudgetsResponse {
+  status_code: number;
+  projectId: string;
+  results: UserBudgetResult[];
+  counts: { requested: number; updated: number; unchanged: number; notFound: number; invalid: number };
+  detail: string;
+}
