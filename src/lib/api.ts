@@ -316,15 +316,29 @@ export async function getUserAllocationPage(
   return apiRequest<UserAllocationResponse>(`${USER_ALLOCATION_URL}?${params.toString()}`)
 }
 
-/** Safety stop so a misbehaving `hasMore` can never loop forever (10 pages = 1k users). */
-const MAX_USER_ALLOCATION_PAGES = 10
+/** Server page size for user allocation. */
+export const USER_ALLOCATION_SERVER_PAGE_SIZE = 100
+/** Safety stop so a misbehaving `hasMore` can never loop forever (50 pages = 5k users). */
+export const MAX_USER_ALLOCATION_PAGES = 50
+/** Raised when a project has more users than the client is willing to load. */
+export class UserAllocationTooLargeError extends Error {
+  constructor(public maxUsers: number) {
+    super(
+      `This project has more than ${maxUsers.toLocaleString()} users (${MAX_USER_ALLOCATION_PAGES} pages), which is more than can be loaded here. User budgets cannot be shown or edited for this project.`
+    )
+    this.name = 'UserAllocationTooLargeError'
+  }
+}
 
 /**
  * Loads every user by requesting pages in order until `pagination.hasMore` is
  * false. Search, sort and paging are then done on the returned list.
+ * `onPage` receives the users loaded so far after each page that has more to
+ * follow; returning false stops loading.
  */
 export async function getUserAllocation(
-  projectId: string
+  projectId: string,
+  onPage?: (partial: Pick<UserAllocationResponse, 'budgetScope' | 'users'>) => boolean
 ): Promise<Pick<UserAllocationResponse, 'budgetScope' | 'users'>> {
   const users: UserAllocationResponse['users'] = []
   let budgetScope: UserAllocationResponse['budgetScope'] = 'project'
@@ -333,8 +347,9 @@ export async function getUserAllocation(
     budgetScope = res.budgetScope
     users.push(...(res.users ?? []))
     if (!res.pagination?.hasMore) return { budgetScope, users }
+    if (onPage && !onPage({ budgetScope, users: [...users] })) return { budgetScope, users }
   }
-  throw new Error('Too many user pages returned; stopped loading users')
+  throw new UserAllocationTooLargeError(MAX_USER_ALLOCATION_PAGES * USER_ALLOCATION_SERVER_PAGE_SIZE)
 }
 /** Switches a project to user-level budgets. Only `user` is accepted (one-way). */
 export async function updateBudgetScope(projectId: string): Promise<UpdateBudgetScopeResponse> {
@@ -344,11 +359,11 @@ export async function updateBudgetScope(projectId: string): Promise<UpdateBudget
   )
 }
 /** Server limit per PATCH (MAX_BULK_USER_BUDGET_EDITS). */
-const MAX_BULK_USER_BUDGET_EDITS = 500
+const MAX_BULK_USER_BUDGET_EDITS = 5000
 
 /**
  * Sets the budget for one or many users. Valid items apply even if others fail.
- * More than 500 items are sent as sequential chunks (the server takes a
+ * More than 5000 items are sent as sequential chunks (the server takes a
  * per-project lock, so chunks must not run in parallel) and merged.
  */
 export async function updateUserBudgets(

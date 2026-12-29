@@ -159,7 +159,7 @@ export const ToastContainer: React.FC<ToastContainerProps> = ({ toasts, onRemove
   const portalElement = document.getElementById('toast-portal') || document.body
 
   return createPortal(
-    <div className="fixed top-4 right-4 z-50 space-y-2">
+    <div className="fixed top-4 right-4 z-[2000] space-y-2">
       {toasts.map((toast) => (
         <ToastItem
           key={toast.id}
