@@ -1,17 +1,18 @@
 'use client'
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
-import { Drawer, Popconfirm, Segmented } from 'antd'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Drawer, Popconfirm, Segmented, Spin } from 'antd'
 import { Button } from '@/components/ui/Button'
 import {
   getAdoptionInsights,
   getUserAllocation,
+  UserAllocationTooLargeError,
   updateBudgetScope,
   updateUserBudgets,
 } from '@/lib/api'
 import { formatCurrency } from '@/lib/utils'
 import { BudgetScope, TokenAllocationProject, UserAllocationUser } from '@/types'
 import { useToast } from '@/contexts/ToastContext'
-import { Search, ArrowUp, ArrowDown, ArrowUpDown, Pencil, Check, Wallet, Activity, PiggyBank, DollarSign, Plus, Divide, Info, X } from 'lucide-react'
+import { Search, ArrowUp, ArrowDown, ArrowUpDown, Pencil, Check, Wallet, Activity, PiggyBank, DollarSign, Plus, Divide, Info, X, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from 'lucide-react'
 
 interface EditTokenAllocationDrawerProps {
   project: TokenAllocationProject | null
@@ -23,7 +24,7 @@ interface EditTokenAllocationDrawerProps {
   onError: (message: string) => void
 }
 
-const PAGE_SIZE = 25
+const PAGE_SIZE = 100
 type SortKey = 'user' | 'used' | 'usage' | 'budget'
 
 export function EditTokenAllocationDrawer({
@@ -40,13 +41,20 @@ export function EditTokenAllocationDrawer({
 
   // Budget scope + per-user state
   const [scope, setScope] = useState<BudgetScope | null>(null)
-  const [scopeLoading, setScopeLoading] = useState(false)
   const [switching, setSwitching] = useState(false)
   const [users, setUsers] = useState<UserAllocationUser[]>([])
   const [usersLoading, setUsersLoading] = useState(false)
   const [usersError, setUsersError] = useState<string | null>(null)
+  const [tooLarge, setTooLarge] = useState(false)
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
+  // Text being typed in "Go to"; null means the box mirrors the current page.
+  const [gotoDraft, setGotoDraft] = useState<string | null>(null)
+  // Identifies the latest user load so a slower, older one is ignored.
+  const loadSeq = useRef(0)
+  // False until every server page has arrived once for the open project.
+  const [allLoaded, setAllLoaded] = useState(false)
+  const allLoadedRef = useRef(false)
   const [sort, setSort] = useState<{ key: SortKey; dir: 'asc' | 'desc' } | null>(null)
   // userId -> draft input text (only for edited rows; persists across pages)
   const [drafts, setDrafts] = useState<Record<string, string>>({})
@@ -87,8 +95,12 @@ export function EditTokenAllocationDrawer({
       setConfirmed(false)
       setSaving(false)
       setEditingBudget(false)
+      setConfirmSwitchOpen(false)
       setScope(null)
       setUsers([])
+      allLoadedRef.current = false
+      setAllLoaded(false)
+      setSort(null)
       setUsersError(null)
       setSearch('')
       setPage(1)
@@ -100,22 +112,42 @@ export function EditTokenAllocationDrawer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project?._id])
 
-  // Loads every server page (100 users each) until none is left; search and paging happen in the browser.
+  // Loads every server page (100 users each). The first load shows users as they arrive;
+  // reloads keep the current full list until the new one is complete.
   const loadUsers = useCallback(async () => {
+    const seq = ++loadSeq.current
     if (!projectId) return
     setUsersLoading(true)
     setUsersError(null)
+    setTooLarge(false)
     try {
-      const res = await getUserAllocation(projectId)
+      const res = await getUserAllocation(projectId, (partial) => {
+        if (seq !== loadSeq.current) return false // drawer closed or project changed
+        if (!allLoadedRef.current) {
+          setScope(partial.budgetScope)
+          setUsers(partial.users)
+        }
+        return true
+      })
+      if (seq !== loadSeq.current) return null
+      allLoadedRef.current = true
+      setAllLoaded(true)
       setScope(res.budgetScope)
       setUsers(res.users ?? [])
       return res.users ?? []
     } catch (err) {
+      if (seq !== loadSeq.current) return null
+      // Never keep a partial or stale list on screen when the full list is unavailable.
+      if (err instanceof UserAllocationTooLargeError) {
+        setUsers([])
+        setSelected(new Set())
+        setDrafts({})
+      }
       setUsersError(err instanceof Error ? err.message : 'Failed to load users')
+      setTooLarge(err instanceof UserAllocationTooLargeError)
       return null
     } finally {
-      setUsersLoading(false)
-      setScopeLoading(false)
+      if (seq === loadSeq.current) setUsersLoading(false)
     }
   }, [projectId])
 
@@ -171,11 +203,8 @@ export function EditTokenAllocationDrawer({
     setPage(1)
   }
 
-  // Initial load shows the scope skeleton; later loads only the user list.
   useEffect(() => {
-    if (projectId && scope === null) setScopeLoading(true)
     loadUsers()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadUsers])
 
   // ----- Project-level form -----
@@ -218,7 +247,7 @@ export function EditTokenAllocationDrawer({
           // A stored 0 is treated like "unset": the backend can report 0 with hasBudget true.
           if (!u.hasBudget || u.allocatedAmount === 0) prefill[u.userId] = String(Math.round(u.usedAmount * 100) / 100)
         })
-        setDrafts(prefill)
+        setDrafts((prev) => ({ ...prefill, ...prev }))
       }
     } catch (err) {
       showError(err instanceof Error ? err.message : 'Failed to switch budget scope')
@@ -291,6 +320,14 @@ export function EditTokenAllocationDrawer({
   const tokensLeft =
     effectiveAllocated != null && usedTotal != null ? effectiveAllocated - usedTotal : null
   const card = 'rounded-lg border px-4 py-3 shadow-sm'
+  // The scope toggle stays in a loading state until every request has finished.
+  const toggleLoading = usersLoading || usedLoading || switching
+
+  const commitGoto = () => {
+    const n = Math.trunc(Number(gotoDraft))
+    if (gotoDraft !== null && n >= 1) setPage(Math.min(n, Math.max(totalPages, 1)))
+    setGotoDraft(null)
+  }
   // ----- Per-user limits -----
   // A user's budget caps their total spend, so used amount counts against it.
   // Headroom (budget - used) is drawn from the project's remaining pool (tokensLeft).
@@ -308,7 +345,7 @@ export function EditTokenAllocationDrawer({
   const totalHeadroom = users.reduce((sum, u) => sum + headroom(u), 0)
   /** Max budget for a user, or null when the pool can't be computed yet. */
   const maxBudgetFor = (u: UserAllocationUser): number | null => {
-    if (tokensLeft == null) return null
+    if (tokensLeft == null || !allLoaded) return null
     const othersClaimed = totalHeadroom - headroom(u)
     return round2(u.usedAmount + Math.max(tokensLeft - othersClaimed, 0))
   }
@@ -343,7 +380,7 @@ export function EditTokenAllocationDrawer({
       : null
 
   const canApplyFill =
-    fillTargets.length > 0 && (fillMode === 'split' ? splitShare != null : fillAmount != null)
+    allLoaded && fillTargets.length > 0 && (fillMode === 'split' ? splitShare != null : fillAmount != null)
 
   const applyQuickFill = () => {
     if (!canApplyFill) return
@@ -398,6 +435,7 @@ export function EditTokenAllocationDrawer({
   const hasUserChanges = scope === 'user' && changedItems.length > 0
   const canSubmit =
     (hasChanges || hasUserChanges) &&
+    (!hasUserChanges || allLoaded) &&
     !costIsInvalid &&
     dirtyItems.invalid === 0 &&
     overLimitCount === 0 &&
@@ -434,6 +472,17 @@ export function EditTokenAllocationDrawer({
       ? 'border-red-100 from-red-50'
       : 'border-emerald-100 from-emerald-50'
   } bg-gradient-to-br to-white`
+  const loadError = (
+    <div role="alert" className="rounded-lg border border-red-100 bg-red-50 p-3 text-xs text-red-600">
+      {usersError}{' '}
+      {!tooLarge && (
+        <button type="button" className="underline" onClick={loadUsers}>
+          Retry
+        </button>
+      )}
+    </div>
+  )
+
   const chip = (tone: string, icon: React.ReactNode) => (
     <span className={`inline-flex h-6 w-6 items-center justify-center rounded-md ${tone}`}>{icon}</span>
   )
@@ -617,9 +666,7 @@ export function EditTokenAllocationDrawer({
                     : 'One budget is shared by the whole project.'}
                 </p>
               </div>
-              {scopeLoading ? (
-                <div className="h-8 w-40 animate-pulse rounded bg-gray-100" />
-              ) : (
+              <Spin size="small" spinning={toggleLoading}>
                 <Popconfirm
                   open={confirmSwitchOpen}
                   title="Switch to user budgets?"
@@ -633,8 +680,8 @@ export function EditTokenAllocationDrawer({
                 >
                   <span>
                     <Segmented
-                      value={scope ?? 'project'}
-                      disabled={switching || scope === null}
+                      value={scope ?? ''}
+                      disabled={toggleLoading || scope === null}
                       options={[
                         { label: 'Project', value: 'project', disabled: scope === 'user' },
                         { label: 'User', value: 'user' },
@@ -650,16 +697,19 @@ export function EditTokenAllocationDrawer({
                     />
                   </span>
                 </Popconfirm>
-              )}
+              </Spin>
             </div>
+
+            {/* While the scope is unknown the user section below is hidden, so show load errors here. */}
+            {scope !== 'user' && usersError && <div className="mt-3">{loadError}</div>}
 
             {/* User budgets (user scope only) */}
             {scope === 'user' && (
               <div className="mt-4 border-t border-gray-100 pt-4">
               <div className="mb-2 flex items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-3">
-                  <h3 className="text-sm font-medium text-gray-700">User budgets ({totalUsers})</h3>
-                  {tokensLeft != null && (
+                  <h3 className="text-sm font-medium text-gray-700">User budgets ({totalUsers}{!allLoaded && ' loaded so far'})</h3>
+                  {tokensLeft != null && allLoaded && (
                     <span
                       className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
                         tokensLeft - totalHeadroom < 0
@@ -677,23 +727,19 @@ export function EditTokenAllocationDrawer({
                   <input
                     type="text"
                     value={search}
+                    disabled={!allLoaded}
                     onChange={(e) => {
                       setSearch(e.target.value)
                       setPage(1)
                     }}
-                    placeholder="Search name or email"
+                    placeholder={allLoaded ? 'Search name or email' : 'Search after loading'}
                     className="w-full rounded-md border border-gray-200 py-1.5 pl-8 pr-2 text-xs focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                   />
                 </div>
               </div>
 
               {usersError ? (
-                <div className="rounded-lg border border-red-100 bg-red-50 p-3 text-xs text-red-600">
-                  {usersError}{' '}
-                  <button className="underline" onClick={loadUsers}>
-                    Retry
-                  </button>
-                </div>
+                loadError
               ) : (
                 <>
                 <div className="mb-3 rounded-xl border border-indigo-100 bg-indigo-50/50 p-4">
@@ -705,7 +751,7 @@ export function EditTokenAllocationDrawer({
                       Choose how to calculate budgets for {selectedUsers.length > 0 ? 'selected' : 'all'} users:
                     </div>
                     <div className="flex items-center gap-4 text-xs">
-                      {unsetUsers.length > 0 && (
+                      {allLoaded && unsetUsers.length > 0 && (
                         <button
                           type="button"
                           className="font-medium text-indigo-700 underline"
@@ -832,6 +878,7 @@ export function EditTokenAllocationDrawer({
                           <input
                             type="checkbox"
                             aria-label="Select all users"
+                            disabled={!allLoaded}
                             checked={allFilteredSelected}
                             ref={(el) => {
                               if (el) el.indeterminate = !allFilteredSelected && someFilteredSelected
@@ -844,6 +891,7 @@ export function EditTokenAllocationDrawer({
                           <button
                             type="button"
                             onClick={() => toggleSort('user')}
+                            disabled={!allLoaded}
                             className="inline-flex items-center gap-1 font-medium hover:text-gray-800"
                           >
                             User
@@ -854,6 +902,7 @@ export function EditTokenAllocationDrawer({
                           <button
                             type="button"
                             onClick={() => toggleSort('used')}
+                            disabled={!allLoaded}
                             className="inline-flex items-center gap-1 font-medium hover:text-gray-800"
                           >
                             Used
@@ -864,6 +913,7 @@ export function EditTokenAllocationDrawer({
                           <button
                             type="button"
                             onClick={() => toggleSort('usage')}
+                            disabled={!allLoaded}
                             className="inline-flex items-center gap-1 font-medium hover:text-gray-800"
                           >
                             Usage
@@ -874,6 +924,7 @@ export function EditTokenAllocationDrawer({
                           <button
                             type="button"
                             onClick={() => toggleSort('budget')}
+                            disabled={!allLoaded}
                             className="inline-flex items-center gap-1 font-medium hover:text-gray-800"
                           >
                             Budget ($)
@@ -882,7 +933,7 @@ export function EditTokenAllocationDrawer({
                         </th>
                       </tr>
                     </thead>
-                    <tbody className={usersLoading ? 'opacity-50' : ''}>
+                    <tbody className={usersLoading && allLoaded ? 'opacity-50' : ''}>
                       {pageUsers.length === 0 && !usersLoading && (
                         <tr>
                           <td colSpan={5} className="px-4 py-6 text-center text-gray-400">
@@ -997,27 +1048,45 @@ export function EditTokenAllocationDrawer({
                 </>
               )}
 
-              <div className="mt-3 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs text-gray-500">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={currentPage <= 1}
-                    onClick={() => setPage(currentPage - 1)}
-                  >
-                    Prev
+              <div className="mt-3 flex items-start justify-between gap-2 text-xs text-gray-500">
+                <div className="flex items-center gap-2">
+                  <Button variant="outline" size="sm" aria-label="First page" title="First page" disabled={currentPage <= 1} onClick={() => setPage(1)}>
+                    <ChevronsLeft className="h-4 w-4" aria-hidden />
+                  </Button>
+                  <Button variant="outline" size="sm" aria-label="Previous page" title="Previous page" disabled={currentPage <= 1} onClick={() => setPage(currentPage - 1)}>
+                    <ChevronLeft className="h-4 w-4" aria-hidden />
                   </Button>
                   <span>
-                    {totalPages === 0 ? 0 : currentPage} / {totalPages}
+                    Page {totalPages === 0 ? 0 : currentPage} / {totalPages}
                   </span>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={currentPage >= totalPages}
-                    onClick={() => setPage(currentPage + 1)}
-                  >
-                    Next
+                  <Button variant="outline" size="sm" aria-label="Next page" title="Next page" disabled={currentPage >= totalPages} onClick={() => setPage(currentPage + 1)}>
+                    <ChevronRight className="h-4 w-4" aria-hidden />
                   </Button>
+                  <Button variant="outline" size="sm" aria-label="Last page" title="Last page" disabled={currentPage >= totalPages} onClick={() => setPage(totalPages)}>
+                    <ChevronsRight className="h-4 w-4" aria-hidden />
+                  </Button>
+                </div>
+                <div className="flex flex-col items-end gap-1">
+                  <label className="flex items-center gap-1">
+                    Go to
+                    <input
+                      type="number"
+                      min={1}
+                      max={Math.max(totalPages, 1)}
+                      disabled={totalPages <= 1}
+                      value={gotoDraft ?? String(currentPage)}
+                      onChange={(e) => setGotoDraft(e.target.value)}
+                      onBlur={commitGoto}
+                      onKeyDown={(e) => e.key === 'Enter' && commitGoto()}
+                      className="h-7 w-16 rounded border border-gray-300 px-1 text-center"
+                      aria-label="Go to page"
+                    />
+                  </label>
+                  <span>
+                    {totalUsers === 0
+                      ? '0 users'
+                      : `${(currentPage - 1) * PAGE_SIZE + 1}-${Math.min(currentPage * PAGE_SIZE, totalUsers)} of ${totalUsers} users${allLoaded ? '' : ' loaded so far'}`}
+                  </span>
                 </div>
               </div>
               {overLimitCount > 0 && (
